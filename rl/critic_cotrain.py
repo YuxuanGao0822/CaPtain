@@ -229,7 +229,7 @@ def score_chain(critic: CoCritic, hidden_seq: torch.Tensor, members: list, traj:
 
 def physics_only_advantages(critic: CoCritic, frozen: FrozenCritic, results: list[dict], *, lam: float, sigma: float,
                             device, false_finish_reward: float = 0.0, costs: dict | None = None,
-                            group_keys: list | None = None) -> tuple[list[dict | None], dict]:
+                            group_keys: list | None = None, gigpo_spec: dict | None = None) -> tuple[list[dict | None], dict]:
     """Physics-only co-training (critic_hidden none; the CaPtain pipeline): the critic reads no policy hidden state,
     so its values need no training forward. Every live request state of every scored trajectory is scored here with the
     co-trained critic (before this step's update), same-t next values when the critic has a time feature, GAE lambda over
@@ -246,6 +246,7 @@ def physics_only_advantages(critic: CoCritic, frozen: FrozenCritic, results: lis
     buf = new_buffers()
     keyed: list[dict | None] = []
     pend: dict[int, tuple] = {}     # group sampling: result index -> (adv, total return, rids, start in buf["adv"])
+    gigpo_eps: dict[int, dict] = {}
     for i, r in enumerate(results):
         if not r.get("sample_path") or r.get("verdict") in SKIP_VERDICTS or not r.get("episode_dir"):
             keyed.append(None)
@@ -295,14 +296,27 @@ def physics_only_advantages(critic: CoCritic, frozen: FrozenCritic, results: lis
                 buf["cost_stats"][-1]["post_req"] = 0 if fs is None else len(rows) - fs
                 buf["cost_stats"][-1]["host_success"] = bool(host)
         rids = driver_response_ids(r["episode_dir"])
+        total_ret = ret + sum((imm or {}).values())
         if group_keys is not None:
-            pend[i] = (adv, ret + sum((imm or {}).values()), rids, len(buf["adv"]))
+            pend[i] = (adv, total_ret, rids, len(buf["adv"]))
+        if gigpo_spec is not None:
+            gigpo_eps[i] = {
+                "rows": rows, "task_key": task_key, "adv_gae": adv, "imm": imm, "ret": ret,
+                "total_return": total_ret, "host_success": bool(host),
+                "agent_finished": termination(r) == "agent_finished", "rids": rids, "buf_start": len(buf["adv"]),
+            }
         keyed.append({rids[k]: a / sigma for k, a in adv.items() if k in rids})
         buf["x"].append(x)
         buf["y"] += [R] * len(rows)
         buf["rows"] += [(i, 0, k, val) for k, val in enumerate(v)]
         buf["adv"] += list(adv.values())
-    if group_keys is not None:
+    if gigpo_spec is not None:
+        from gigpo_credit import apply_gigpo_advantages
+        apply_gigpo_advantages(keyed, buf, gigpo_eps, group_keys, sigma, gigpo_spec)
+        for idx, rec in gigpo_eps.items():
+            if "adv_combined" in rec:
+                results[idx]["request_advantages_raw"] = rec["adv_combined"]
+    elif group_keys is not None:
         _group_relative(keyed, buf, pend, group_keys, sigma)
     return keyed, buf
 

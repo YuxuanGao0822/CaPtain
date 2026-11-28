@@ -174,6 +174,9 @@ DEFAULTS = {
     # rank instead of refusing the batch). None = off (commands unchanged). Not a layout key: relocate changes it only between
     # None and the pinned OVERLENGTH_GUARD_ALLOWANCES value, either way.
     "overlength_guard": None,
+    # PA-GiGPO step-level anchor credit + decoupled solved-suffix termination (rl/gigpo_credit.py); default off
+    "gigpo_spec": None,
+    "stratified_finish_sampling": False,
 }
 TRAIN_KEYS = ("lr", "kl_beta", "adv_std_floor", "max_grad_norm", "warmup_steps", "save_steps", "max_steps", "seed",
               "lora_r", "lora_alpha", "max_seq_tokens", "hard_max_tokens", "prompts_per_step", "num_generations", "max_infrastructure_rate",
@@ -184,7 +187,7 @@ SOURCE_FILES = ("train.py", "grad_accum.py", "raw_request_training.py", "env_ser
                 "reward.py", "training_resume.py", "rollout_storage.py", "fresh_run.py", "toolchain_preflight.py",
                 "reward_segment.py", "segment_bank.py",
                 "segment_curriculum.py", "prefix_chains.py", "code_reward.py", "infra_pipeline.py", "physics_critic.py",
-                "critic_features.py", "critic_cotrain.py", "nccl_refit.py", "stream_pool.py", "vllm_worker_ext.py",
+                "critic_features.py", "critic_cotrain.py", "gigpo_credit.py", "nccl_refit.py", "stream_pool.py", "vllm_worker_ext.py",
                 "fresh_start_bank.py")
 SEGMENT_TRAIN_KEYS = ("segment_horizon", "curriculum_episode_fraction", "curriculum_frontier_step", "curriculum_advance_fraction",
                       "max_infidelity_rate", "curriculum_mode", "curriculum_active_fraction", "curriculum_active_min_delta",
@@ -490,6 +493,17 @@ def validate_advantage_config(cfg):
             or type(cfg["critic_lr"]) not in (int, float) or not cfg["critic_lr"] > 0 \
             or type(cfg["critic_updates"]) is not int or cfg["critic_updates"] < 1:
         raise RunError("critic_cotrain boolean, critic_hidden current|none, critic_lr > 0, critic_updates >= 1")
+    if type(cfg.get("stratified_finish_sampling", False)) is not bool:
+        raise RunError("stratified_finish_sampling must be a boolean")
+    if cfg.get("gigpo_spec") is not None:
+        from gigpo_credit import gigpo_spec_error, resolve_gigpo_spec
+        err = gigpo_spec_error(cfg["gigpo_spec"])
+        if err:
+            raise RunError(err)
+        if cfg["advantage_mode"] != "physcritic" or not cfg["critic_cotrain"] or cfg["critic_hidden"] != "none":
+            raise RunError("gigpo_spec needs the physics-only co-trained critic (advantage_mode physcritic, critic_cotrain, critic_hidden none)")
+        if resolve_gigpo_spec(cfg["gigpo_spec"])["decouple_solved_suffix"] and cfg.get("solved_suffix_credit"):
+            raise RunError("gigpo_spec decouple_solved_suffix replaces solved_suffix_credit; set solved_suffix_credit to false")
     if cfg["advantage_mode"] == "grpo":
         if cfg["critic_dir"] is not None or lam != 0.0 or cfg["critic_cotrain"]:
             raise RunError("critic_dir / gae_lambda / critic_cotrain need advantage_mode physcritic")
@@ -878,6 +892,8 @@ def role_commands(cfg, node, resume=False):
         commands["env"] += ["--student-python", cfg["student_python"]]
     if cfg.get("solved_suffix_credit"):
         commands["env"] += ["--solved-suffix-credit"]
+    if cfg.get("stratified_finish_sampling"):
+        commands["env"] += ["--stratified-finish-sampling"]
     if cfg.get("artifact_root"):
         commands["env"] += ["--artifact-root", str(cfg["artifact_root"])]
     if (cfg.get("heldout_monitor") or {}).get("ev12_harness"):
@@ -975,6 +991,8 @@ def role_commands(cfg, node, resume=False):
         train += ["--cocritic-live", str(Path(cfg["run_dir"]) / "cocritic_live.pt")]
     if cfg.get("reward_patch"):                # missed-finish fix part C: from the config (not the saved args)
         train += ["--reward-patch", json.dumps(cfg["reward_patch"], sort_keys=True)]
+    if cfg.get("gigpo_spec"):                  # PA-GiGPO step-level anchor credit (rl/gigpo_credit.py)
+        train += ["--gigpo-spec", json.dumps(cfg["gigpo_spec"], sort_keys=True)]
     if cfg.get("staged_reward"):               # staged subgoal reward: from the config on every start / resume (pinned switch)
         train += ["--staged-reward", json.dumps(cfg["staged_reward"], sort_keys=True)]
     if cfg.get("overlength_guard"):            # over-length guard (trainer side): from the config on every start / resume (pinned switch)
@@ -1119,7 +1137,8 @@ LAYOUT_KEYS = ("nnodes", "single_node", "rollout_nodes", "train_nodes", "train_g
                "prefix_tree", "pack_assignment",   # shared-prefix computation / rank assignment (objective unchanged)
                "harness_fast_loop", "harness_lazy_render",
                "heldout_monitor",   # no-gradient held-out monitor episodes
-               "reward_patch")      # missed-finish reward change; the harness fast-loop gates above are identity-tested
+               "reward_patch",      # missed-finish reward change; the harness fast-loop gates above are identity-tested
+               "gigpo_spec", "stratified_finish_sampling")
 
 
 # Mid-run changes. relocate() normally accepts only LAYOUT_KEYS (and max_steps / save_steps / harness / start_exclude); every

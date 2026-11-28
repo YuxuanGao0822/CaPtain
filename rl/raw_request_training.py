@@ -66,6 +66,13 @@ def validate_rollout(raw: dict) -> tuple[list[dict], int]:
     if len(selected) > len(metadata):
         raise InvalidRollout("selected request count exceeds candidates")
     probability = len(selected) / len(metadata)
+    stratified = raw.get("selection_method") == "stratified_without_replacement"
+    mand_set: set[int] = set()
+    if stratified:
+        mand_raw = raw.get("mandatory_request_indices")
+        if not isinstance(mand_raw, list) or any(type(x) is not int or x not in by_id for x in mand_raw) or len(set(mand_raw)) != len(mand_raw):
+            raise InvalidRollout("invalid mandatory_request_indices for stratified selection")
+        mand_set = set(mand_raw)
     seen = set()
     for record in selected:
         index = _positive_int(record.get("request_index"), "request_index")
@@ -86,10 +93,25 @@ def validate_rollout(raw: dict) -> tuple[list[dict], int]:
                 raise InvalidRollout(f"{length_name} mismatch for request {index}")
         p = record.get("inclusion_probability")
         weight = record.get("loss_weight")
-        if not isinstance(p, (int, float)) or not math.isclose(p, probability, rel_tol=1e-9):
+        if stratified:
+            if len(selected) == len(metadata):
+                expected_p = 1.0
+            elif len(mand_set) >= len(selected):
+                if index not in mand_set:
+                    raise InvalidRollout(f"non-mandatory request {index} selected when mandatory pool fills budget")
+                expected_p = len(selected) / len(mand_set)
+            elif index in mand_set:
+                expected_p = 1.0
+            else:
+                expected_p = (len(selected) - len(mand_set)) / (len(metadata) - len(mand_set))
+        else:
+            expected_p = probability
+        if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isclose(p, expected_p, rel_tol=1e-9):
             raise InvalidRollout(f"invalid sampling probability for request {index}")
-        if not isinstance(weight, (int, float)) or not math.isfinite(weight) or not math.isclose(weight * p, 1.0, rel_tol=1e-9):
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or not math.isclose(weight * p, 1.0, rel_tol=1e-9):
             raise InvalidRollout(f"invalid inclusion weight for request {index}")
+    if stratified and len(mand_set) < len(selected) and not mand_set.issubset(seen):
+        raise InvalidRollout("stratified selection omitted a mandatory request")
     return selected, total
 
 

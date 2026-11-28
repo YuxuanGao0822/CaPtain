@@ -1428,6 +1428,19 @@ def advantage_arg_error(args) -> str | None:
             return "ratio masking needs --score-centering (the sampler log-probabilities come with the top-k record)"
         if args.is_cap is not None:
             return "ratio masking replaces --is-cap; use one off-policy correction"
+    gspec = getattr(args, "gigpo_spec", None)
+    if gspec is not None:
+        if args.advantage_mode != "physcritic" or not getattr(args, "critic_cotrain", False) \
+                or getattr(args, "critic_hidden", "current") != "none":
+            return "--gigpo-spec needs the physics-only co-trained critic (--advantage-mode physcritic --critic-cotrain --critic-hidden none)"
+        try:
+            parsed = json.loads(gspec) if isinstance(gspec, str) else gspec
+        except ValueError as exc:
+            return f"--gigpo-spec invalid JSON: {exc}"
+        from gigpo_credit import gigpo_spec_error
+        err = gigpo_spec_error(parsed)
+        if err:
+            return f"--gigpo-spec: {err}"
     if args.advantage_mode == "grpo":
         if args.critic_dir is not None or args.gae_lambda != 0.0 or getattr(args, "critic_cotrain", False) \
                 or float(getattr(args, "false_finish_reward", 0.0)):
@@ -1753,6 +1766,8 @@ def main() -> None:
     ap.add_argument("--group-advantage", choices=("group", "critic"), default="group",
                     help="with --stream-group-size > 1: 'group' = outcome part group-relative (G_i - group mean of the total return) "
                          "+ the critic's per-request shaping; 'critic' = plain critic GAE advantages (only the sampling changes)")
+    ap.add_argument("--gigpo-spec", default=None,
+                    help="PA-GiGPO JSON config for anchor-state step advantages and decoupled solved-suffix termination (rl/gigpo_credit.py); default off")
     ap.add_argument("--grad-accum-rounds", type=int, default=1,
                     help="one optimizer step per this many collection rounds (gradients of the rounds summed with the normalisation of "
                          "one big batch, rl/grad_accum.py); checkpoints only at cycle boundaries (save_steps, start_step, max_steps % K == 0)")
@@ -1836,6 +1851,10 @@ def main() -> None:
             ap.error("--staged-reward: " + err)
         RETURN_COSTS = dict(RETURN_COSTS, staged=staged)
         print(f"[staged] staged one-shot subgoal reward ON: credit {staged['credit']}, ladders {sorted(staged['ladders'])}", flush=True)
+    GIGPO_SPEC = None
+    if args.gigpo_spec:
+        GIGPO_SPEC = json.loads(args.gigpo_spec)
+        print(f"[gigpo] PA-GiGPO ON: {GIGPO_SPEC}", flush=True)
     if args.grad_accum_rounds > 1:
         k = args.grad_accum_rounds
         if args.save_steps % k or args.start_step % k or args.max_steps % k:
@@ -2476,7 +2495,8 @@ def main() -> None:
                     group_on = args.stream_group_size > 1 and args.group_advantage == "group"
                     keyed, co_pre = CC.physics_only_advantages(cocritic, critic, results, lam=args.gae_lambda, sigma=sigma, device=device,
                                                               false_finish_reward=args.false_finish_reward, costs=RETURN_COSTS,
-                                                              **({"group_keys": [r.get("start_group") for r in results]} if group_on else {}))
+                                                              **({"group_keys": [r.get("start_group") for r in results]} if group_on else {}),
+                                                              **({"gigpo_spec": GIGPO_SPEC} if GIGPO_SPEC is not None else {}))
                     gs = co_pre.get("group_stats")
                     if gs:      # group sampling: groups used, flat groups (no outcome signal), fallbacks
                         critic_metrics.update({"group/groups": gs["groups"], "group/flat_fraction": gs["flat_groups"] / max(1, gs["groups"]),
@@ -2484,6 +2504,9 @@ def main() -> None:
                                                "group/mean_abs_outcome": gs["outcome_abs"] / max(1, gs["episodes"]),
                                                "group/outcome_mean_absmax": gs.get("outcome_mean_absmax"),
                                                "group/scored_group_sizes": gs.get("group_sizes")})
+                    ggs = co_pre.get("gigpo_stats")
+                    if ggs:
+                        critic_metrics.update(ggs)
                     cs = co_pre.get("cost_stats") or []
                     if cs:      # reward-cost monitoring: actions, bad actions, perception calls, costs, missed finish, exhaustion
                         n = len(cs)

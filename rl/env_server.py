@@ -69,7 +69,8 @@ def code_fields(label: dict | None) -> dict:
 
 def build_training_sample(rec: dict, *, sid: str, max_training_requests: int = 4, ended_at: float | None = None,
                           solved_suffix: set[int] | None = None, code: dict[int, dict] | None = None,
-                          max_request_tokens: int | None = None) -> dict:
+                          max_request_tokens: int | None = None,
+                          mandatory_request_indices: set[int] | None = None) -> dict:
     """Validate the complete original record before uniformly selecting requests. With ``ended_at`` (the driver's exit
     time) a request whose response arrived after the episode ended (the driver was stopped at the wall-time deadline
     while waiting for it) is recorded but not eligible: the policy's output was never acted on.
@@ -169,16 +170,25 @@ def build_training_sample(rec: dict, *, sid: str, max_training_requests: int = 4
         })
     full_tokens = sum(q["completion_length"] for q in eligible)
     seed = int.from_bytes(hashlib.sha256(f"{SAMPLE_FORMAT}:{sid}".encode("utf-8")).digest()[:8], "big")
-    selected_count = len(eligible) if max_training_requests < 0 else min(max_training_requests, len(eligible))
-    chosen = sorted(random.Random(seed).sample(range(len(eligible)), selected_count))
-    probability = selected_count / len(eligible) if eligible else 1.0
-    selected = [dict(eligible[i], inclusion_probability=probability, loss_weight=1.0 / probability) for i in chosen]
+    if mandatory_request_indices is None:
+        selected_count = len(eligible) if max_training_requests < 0 else min(max_training_requests, len(eligible))
+        chosen = sorted(random.Random(seed).sample(range(len(eligible)), selected_count))
+        probability = selected_count / len(eligible) if eligible else 1.0
+        selected = [dict(eligible[i], inclusion_probability=probability, loss_weight=1.0 / probability) for i in chosen]
+        selection_meta = {"selection_method": "uniform_without_replacement"}
+    else:
+        from gigpo_credit import stratified_select_indices
+        pairs, mand_ids = stratified_select_indices(eligible, max_training_requests, seed=seed,
+                                                    mandatory_request_indices=set(mandatory_request_indices))
+        selected_count = len(pairs)
+        selected = [dict(eligible[i], inclusion_probability=p, loss_weight=1.0 / p) for i, p in pairs]
+        selection_meta = {"selection_method": "stratified_without_replacement", "mandatory_request_indices": mand_ids}
     return {
         "sample_format": SAMPLE_FORMAT, "format_version": 1, "training_requests": selected,
         "full_completion_tokens": full_tokens, "eligible_request_count": len(eligible),
         "eligible_requests": [{k: q[k] for k in ("request_index", "prompt_length", "completion_length")} for q in eligible],
         "selected_request_count": selected_count, "selection_seed": seed,
-        "selection_method": "uniform_without_replacement", "max_training_requests": max_training_requests,
+        **selection_meta, "max_training_requests": max_training_requests,
         "failed_request_count": failed_requests, "empty_completion_request_count": empty_completions,
         **({"max_request_tokens": max_request_tokens, "over_cap_request_count": over_cap} if max_request_tokens is not None else {}),
         "requests": metadata,
@@ -781,9 +791,15 @@ def run_episode(body: dict, segment: dict | None = None) -> dict:
             result["diagnostics"].update(code_reward_version=costs["version"], code_categories=costs["category_counts"],
                                          code_unmapped=costs["unmapped"], code_episode_cost=costs["episode_cost_sum"],
                                          **({"interface": costs["interface"]} if "interface" in costs else {}))
+        mand_idx = None
+        if STATE.get("stratified_finish_sampling"):
+            from gigpo_credit import termination_critical_proxy_indices
+            mand_idx = termination_critical_proxy_indices(out_dir, rec.get("requests") or [])
+            result["diagnostics"]["mandatory_finish_requests"] = len(mand_idx)
         sample = build_training_sample(rec, sid=sid, max_training_requests=cap, ended_at=ended_at, solved_suffix=solved_suffix,
-                                       code=code, **({"max_request_tokens": STATE["max_request_tokens"]}
-                                                     if STATE.get("max_request_tokens") is not None else {}))
+                                       code=code, mandatory_request_indices=mand_idx,
+                                       **({"max_request_tokens": STATE["max_request_tokens"]}
+                                          if STATE.get("max_request_tokens") is not None else {}))
         if code is not None:
             sample["code_reward_version"] = costs["version"]
             result["diagnostics"]["code_selected_cost"] = sum(q.get("code_cost", 0.0) for q in sample["training_requests"])
@@ -944,6 +960,8 @@ def main() -> None:
                          "instead of <episode>/public_sensor_artifacts on NFS; default off")
     ap.add_argument("--max-training-requests", type=int, default=4,
                     help="uniformly select at most N original requests per episode; -1 keeps all")
+    ap.add_argument("--stratified-finish-sampling", action="store_true",
+                    help="Horvitz-Thompson stratified selection: always include finish() attempts and the final request")
     ap.add_argument("--max-request-tokens", type=int, default=None,
                     help="over-length guard: a request with prompt + completion tokens above this (the trainer's hard cap) is not eligible "
                          "for training selection (recorded as over_cap); default off")
@@ -984,6 +1002,7 @@ def main() -> None:
                                          "tool_output_tokens": args.tool_output_tokens, "spill": not args.no_spill_tool_output,
                                          "hard_limit": args.context_hard_limit or None} if args.student_profile else None)},
         "max_training_requests": args.max_training_requests, "solved_suffix_credit": bool(args.solved_suffix_credit),
+        "stratified_finish_sampling": bool(args.stratified_finish_sampling),
         "code_reward": args.code_reward,
         "raw_record_dir": args.raw_record_dir,
     })
