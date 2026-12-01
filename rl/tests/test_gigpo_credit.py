@@ -291,13 +291,13 @@ def test_decoupled_solved_suffix_and_missed_finish():
 
 
 def test_stratified_horvitz_thompson_unbiased_and_validates(tmp_path=None):
-    # 1. Empirical Horvitz-Thompson unbiasedness across 4,000 seeds
+    # 1. Empirical Horvitz-Thompson unbiasedness across 25,000 seeds (SE = sqrt(2 / 25000) = 0.00894; 0.04 > 4.4*SE)
     n_elig, cap = 20, 8
     eligible = [{"request_index": i} for i in range(1, n_elig + 1)]
     mandatory = {5, 20}
     totals = {i: 0.0 for i in range(1, n_elig + 1)}
     mand_hits = {i: 0 for i in mandatory}
-    trials = 4000
+    trials = 25000
     for s in range(trials):
         pairs, mand_ids = GC.stratified_select_indices(eligible, cap, seed=s, mandatory_request_indices=mandatory)
         assert len(pairs) == cap and mand_ids == [5, 20]
@@ -309,7 +309,7 @@ def test_stratified_horvitz_thompson_unbiased_and_validates(tmp_path=None):
     assert all(mand_hits[i] == trials for i in mandatory)
     for rid, tot in totals.items():
         mean_w = tot / trials
-        assert abs(mean_w - 1.0) < 0.03, f"biased HT weight for req {rid}: {mean_w}"
+        assert abs(mean_w - 1.0) < 0.04, f"biased HT weight for req {rid}: {mean_w}"
 
     # 2. End-to-end build_training_sample + raw_request_training.validate_rollout
     rec = _proxy_record(15, sid="strat-sid")
