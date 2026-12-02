@@ -12,15 +12,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+RL_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(RL_DIR))
 import physics_critic as PC  # noqa: E402
 
 HARD = ["libero_10:3", "libero_10:6", "libero_10:8", "libero_10:9", "libero_goal:0", "libero_goal:3", "libero_goal:5", "libero_goal:7"]
 REF = {"libero_10:*": 12, "libero_object:*": 6}
 LIVE_COSTS = {"c_act": 0.008, "c_fail": 0.02, "missed_finish_return": 0.25, "exhaust_reward": -0.1, "ref": REF,
               "post_success_act": True, "post_success_req": 0.005, "post_success_cap": 0.45}
-SPEC_TEXT = (HERE.parent / "configs" / "staged-reward-spec.json").read_text()
+SPEC_TEXT = (RL_DIR / "configs" / "staged-reward-spec.json").read_text()
 SPEC = json.loads(SPEC_TEXT)
 STAGED = SPEC["staged_reward"]
 
@@ -106,9 +106,9 @@ print("REPR " + repr(out))
 '''
 
 
-def _run(code_dir, costs):
+def _run(costs):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", CUDA_VISIBLE_DEVICES="")
-    p = subprocess.run([sys.executable, "-c", DRIVER, str(code_dir), json.dumps(costs)], capture_output=True, text=True, timeout=300, env=env)
+    p = subprocess.run([sys.executable, "-c", DRIVER, str(RL_DIR), json.dumps(costs)], capture_output=True, text=True, timeout=300, env=env)
     assert p.returncode == 0, p.stderr[-2000:]
     return [line for line in p.stdout.splitlines() if line.startswith("REPR ")][0]
 
@@ -129,8 +129,8 @@ def _ret(name, task="libero_10:3", costs=None):
 
 
 def test_staged_changes_only_laddered_failures_on_production_path():
-    off = _eval(_run(HERE, LIVE_COSTS))
-    on = _eval(_run(HERE, dict(LIVE_COSTS, staged=STAGED)))
+    off = _eval(_run(LIVE_COSTS))
+    on = _eval(_run(dict(LIVE_COSTS, staged=STAGED)))
     R_off = [c["R"] for c in off["plain"]["cost_stats"]]
     R_on = [c["R"] for c in on["plain"]["cost_stats"]]
     exp = {"d1": 0.15 / 4, "d2": 0.15 * 2 / 4, "d3": 0.15 * 3 / 4, "undone": 0.15 / 4, "farm": 0.15 / 4, "g1prog": 0.15 / 2}
