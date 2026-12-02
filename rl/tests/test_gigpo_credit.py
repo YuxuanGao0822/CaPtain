@@ -351,10 +351,224 @@ def test_stratified_horvitz_thompson_unbiased_and_validates(tmp_path=None):
     assert crit == {3, 5}
 
 
+def test_anchor_include_perc_called_switch_and_causality(tmp_path=None):
+    tmp = Path(tmp_path or tempfile.mkdtemp()) / "ep_causality"
+    tmp.mkdir(parents=True)
+    # Req 1 calls segment (perception), Req 2 & 3 call move_to.
+    # Marks store call_index completed BEFORE each request: 0 before req 1, 1 before req 2, 2 before req 3.
+    goal = {
+        "satisfied": False,
+        "target_position_m": [0.5, 0.0, 0.02],
+        "destination_position_m": [0.6, 0.1, 0.02],
+        "distance_to_goal": 0.14,
+        "progress_kind": "object",
+    }
+    marks = [
+        {"request_index": 1, "call_index": 0, "eef": [0.5, 0.0, 0.25], "goal_states": {"g0": goal},
+         "objects": {"bowl": [0.5, 0.0, 0.02]}, "environment_step": 10},
+        {"request_index": 2, "call_index": 1, "eef": [0.5, 0.0, 0.25], "goal_states": {"g0": goal},
+         "objects": {"bowl": [0.5, 0.0, 0.02]}, "environment_step": 10},
+        {"request_index": 3, "call_index": 2, "eef": [0.5, 0.0, 0.20], "goal_states": {"g0": goal},
+         "objects": {"bowl": [0.5, 0.0, 0.02]}, "environment_step": 20},
+    ]
+    calls = [
+        {"call_index": 1, "name": "segment", "arguments": {}, "success": True, "consumes_action": False},
+        {"call_index": 2, "name": "move_to", "arguments": {"gripper": "open"}, "success": True, "consumes_action": True},
+        {"call_index": 3, "name": "move_to", "arguments": {"gripper": "open"}, "success": True, "consumes_action": True},
+    ]
+    reqs = [{"index": i, "response_id": f"c-r{i}"} for i in (1, 2, 3)]
+    (tmp / "hidden_request_marks.jsonl").write_text("".join(json.dumps(r) + "\n" for r in marks))
+    (tmp / "calls.jsonl").write_text("".join(json.dumps(r) + "\n" for r in calls))
+    (tmp / "driver").mkdir()
+    (tmp / "driver" / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in reqs))
+
+    rows, _ = PC.cf.episode_states(str(tmp))
+    # Request 1 issued a perception call (req_perc == 1), yet pre-request perc_called MUST be 0.0 (no current-action leak)
+    assert rows[0]["req_perc"] == 1
+    assert rows[0]["f"]["perc_called"] == 0.0 and rows[0]["f"]["n_perc"] == 0
+    # Request 2 sees historical perception from request 1
+    assert rows[1]["req_perc"] == 0
+    assert rows[1]["f"]["perc_called"] == 1.0 and rows[1]["f"]["n_perc"] == 1
+
+    k_true_0 = GC.anchor_state_key(rows[0], scope_key=("group", 0), include_perc_called=True)
+    k_true_1 = GC.anchor_state_key(rows[1], scope_key=("group", 0), include_perc_called=True)
+    assert len(k_true_0) == 6 and k_true_0 != k_true_1
+
+    k_false_0 = GC.anchor_state_key(rows[0], scope_key=("group", 0), include_perc_called=False)
+    k_false_1 = GC.anchor_state_key(rows[1], scope_key=("group", 0), include_perc_called=False)
+    assert len(k_false_0) == 5 and k_false_0 == k_false_1
+
+
+def test_four_way_anchor_aggregation_invariants():
+    # Helper to run one spec and return (ep_records_copy, buf, by_(ep,req)_audit_map)
+    def run_spec(ep_recs_in, gkeys, spec):
+        ep_copy = {
+            i: {
+                **rec,
+                "rows": [dict(r, f=dict(r["f"])) for r in rec["rows"]],
+                "adv_gae": dict(rec["adv_gae"]),
+                "imm": dict(rec["imm"]) if rec.get("imm") is not None else None,
+                "rids": dict(rec["rids"]),
+            }
+            for i, rec in ep_recs_in.items()
+        }
+        total_reqs = sum(len(r["rows"]) for r in ep_copy.values())
+        keyed = [None] * len(ep_copy)
+        buf = {"adv": [0.0] * total_reqs}
+        audit = []
+        GC.apply_gigpo_advantages(keyed, buf, ep_copy, gkeys, sigma=1.0, spec=spec, audit_out=audit)
+        amap = {(a["ep_idx"], a["request_index"]): a for a in audit}
+        return ep_copy, buf, amap
+
+    # Build 4-rollout group (G=4):
+    # - Anchor A ("pre_approach", norm_dist=0.9): visited by all 4 rollouts (M=4); ep 0 visits 3 times with strictly ordered utilities
+    # - Anchor B ("pre_grasp", norm_dist=0.5): visited by ep 0, 1, 2 (M=3)
+    # - Anchor C ("held_lifted", norm_dist=0.4, grip_closed=1.0): visited by ep 0, 1 (M=2)
+    # - Anchor D ("transport", norm_dist=0.3, grip_closed=1.0): visited ONLY by ep 0 twice (M=1, N=2) + ep 3 single unique anchor E (M=1, N=1)
+    def build_group(u0_shift: float = 0.0, ep1_repeats: int = 1):
+        rows0 = [
+            _row(1, "pre_approach", norm_dist=0.9),
+            _row(2, "pre_approach", norm_dist=0.9),
+            _row(3, "pre_approach", norm_dist=0.9),
+            _row(4, "pre_grasp", norm_dist=0.5),
+            _row(5, "held_lifted", norm_dist=0.4, grip_closed=1.0),
+            _row(6, "transport", norm_dist=0.3, grip_closed=1.0),
+            _row(7, "transport", norm_dist=0.3, grip_closed=1.0),
+        ]
+        adv0 = {
+            1: 0.10 + u0_shift,
+            2: 0.25 + u0_shift,
+            3: 0.45 + u0_shift,
+            4: 0.30,
+            5: 0.50,
+            6: 0.20,
+            7: 0.35,
+        }
+        rows1 = [_row(k, "pre_approach", norm_dist=0.9) for k in range(1, ep1_repeats + 1)] + [
+            _row(ep1_repeats + 1, "pre_grasp", norm_dist=0.5),
+            _row(ep1_repeats + 2, "held_lifted", norm_dist=0.4, grip_closed=1.0),
+        ]
+        adv1 = {k: -0.20 for k in range(1, ep1_repeats + 1)}
+        adv1[ep1_repeats + 1] = -0.10
+        adv1[ep1_repeats + 2] = -0.15
+
+        rows2 = [
+            _row(1, "pre_approach", norm_dist=0.9),
+            _row(2, "pre_grasp", norm_dist=0.5),
+        ]
+        adv2 = {1: 0.05, 2: 0.10}
+
+        rows3 = [
+            _row(1, "pre_approach", norm_dist=0.9),
+            _row(2, "near_goal", norm_dist=0.1, grip_closed=1.0),  # M=1, N=1 singleton
+        ]
+        adv3 = {1: -0.30, 2: 0.42}
+
+        recs = {}
+        offset = 0
+        for idx, (rws, adv, ret, ok) in enumerate((
+            (rows0, adv0, 1.0, True),
+            (rows1, adv1, -0.1, False),
+            (rows2, adv2, -0.1, False),
+            (rows3, adv3, -0.1, False),
+        )):
+            recs[idx] = {
+                "rows": rws, "task_key": "libero_goal:2", "adv_gae": adv,
+                "imm": None, "ret": ret, "total_return": ret,
+                "host_success": ok, "agent_finished": ok,
+                "rids": {int(r["request_index"]): f"e{idx}-r{int(r['request_index'])}" for r in rws},
+                "buf_start": offset,
+            }
+            offset += len(rws)
+        return recs
+
+    base_recs = build_group(u0_shift=0.0, ep1_repeats=1)
+    # Pure GAE step utility (mc_blend=0 -> step_mode="gae") isolates exact control of U_{i,t} = adv_gae[req_idx]
+    common = {"omega": 1.0, "gamma": 0.95, "step_mode": "gae", "scope": "group",
+              "singleton": "critic", "decouple_solved_suffix": True}
+
+    # 0. Default spec is bit-identical to explicit request_equal + anchor_include_perc_called=True
+    c_def, b_def, _ = run_spec(base_recs, [0, 0, 0, 0], common)
+    c_req, b_req, a_req = run_spec(base_recs, [0, 0, 0, 0],
+                                   {**common, "agg_mode": "request_equal", "anchor_include_perc_called": True})
+    assert b_def["adv"] == b_req["adv"]
+    for i in range(4):
+        assert c_def[i]["adv_combined"] == c_req[i]["adv_combined"]
+
+    _, _, a_rol = run_spec(base_recs, [0, 0, 0, 0], {**common, "agg_mode": "rollout_equal"})
+    _, _, a_raw = run_spec(base_recs, [0, 0, 0, 0], {**common, "agg_mode": "raw_loro"})
+    _, _, a_shr = run_spec(base_recs, [0, 0, 0, 0], {**common, "agg_mode": "shrunk_loro"})
+
+    # 1. Zero self-inclusion in LORO baseline + shared baseline across multi-visits of rollout 0 + intra-rollout ordering
+    b0_1 = a_raw[(0, 1)]["anchor_baseline"]
+    b0_2 = a_raw[(0, 2)]["anchor_baseline"]
+    b0_3 = a_raw[(0, 3)]["anchor_baseline"]
+    expected_b0 = (-0.20 + 0.05 + (-0.30)) / 3.0
+    assert math.isclose(b0_1, expected_b0, abs_tol=1e-12)
+    assert b0_1 == b0_2 == b0_3
+    assert a_shr[(0, 1)]["anchor_baseline"] == a_shr[(0, 2)]["anchor_baseline"] == a_shr[(0, 3)]["anchor_baseline"] == b0_1
+
+    # Intra-rollout utility ordering (req 1 < req 2 < req 3) preserved across ALL 4 modes
+    for amap in (a_req, a_rol, a_raw, a_shr):
+        assert amap[(0, 1)]["a_step"] < amap[(0, 2)]["a_step"] < amap[(0, 3)]["a_step"]
+
+    # Shifting ep 0's utilities by +10.0 MUST NOT change ep 0's LORO baseline at all
+    shifted_recs = build_group(u0_shift=10.0, ep1_repeats=1)
+    _, _, a_raw_shift = run_spec(shifted_recs, [0, 0, 0, 0], {**common, "agg_mode": "raw_loro"})
+    _, _, a_shr_shift = run_spec(shifted_recs, [0, 0, 0, 0], {**common, "agg_mode": "shrunk_loro"})
+    assert math.isclose(a_raw_shift[(0, 1)]["anchor_baseline"], b0_1, abs_tol=1e-12)
+    assert math.isclose(a_shr_shift[(0, 1)]["anchor_baseline"], b0_1, abs_tol=1e-12)
+    assert math.isclose(a_raw_shift[(0, 1)]["a_step"] - a_raw[(0, 1)]["a_step"], 10.0, abs_tol=1e-12)
+    assert math.isclose(a_shr_shift[(0, 1)]["a_step"] - a_shr[(0, 1)]["a_step"], 10.0 * (3.0 / 4.0), abs_tol=1e-12)
+
+    # 2. Peer repeat-count invariance: repeating ep 1's pre_approach request 6 times changes request_equal,
+    #    but leaves rollout_equal, raw_loro, and shrunk_loro baselines & ep 0 step advantages bit-identical!
+    rep_recs = build_group(u0_shift=0.0, ep1_repeats=6)
+    _, _, a_req_rep = run_spec(rep_recs, [0, 0, 0, 0], {**common, "agg_mode": "request_equal"})
+    _, _, a_rol_rep = run_spec(rep_recs, [0, 0, 0, 0], {**common, "agg_mode": "rollout_equal"})
+    _, _, a_raw_rep = run_spec(rep_recs, [0, 0, 0, 0], {**common, "agg_mode": "raw_loro"})
+    _, _, a_shr_rep = run_spec(rep_recs, [0, 0, 0, 0], {**common, "agg_mode": "shrunk_loro"})
+    assert not math.isclose(a_req_rep[(0, 1)]["anchor_baseline"], a_req[(0, 1)]["anchor_baseline"], abs_tol=1e-6)
+    for mode_base, mode_rep in ((a_rol, a_rol_rep), (a_raw, a_raw_rep), (a_shr, a_shr_rep)):
+        for req_k in (1, 2, 3):
+            assert math.isclose(mode_rep[(0, req_k)]["anchor_baseline"], mode_base[(0, req_k)]["anchor_baseline"], abs_tol=1e-12)
+            assert math.isclose(mode_rep[(0, req_k)]["a_step"], mode_base[(0, req_k)]["a_step"], abs_tol=1e-12)
+
+    # 3. Exact (M-1)/M shrinkage ratio across M=4 (req 1..3), M=3 (req 4), M=2 (req 5)
+    assert a_raw[(0, 1)]["anchor_M"] == 4
+    assert a_raw[(0, 4)]["anchor_M"] == 3
+    assert a_raw[(0, 5)]["anchor_M"] == 2
+    for key, r_row in a_raw.items():
+        m_val = r_row["anchor_M"]
+        s_row = a_shr[key]
+        if m_val >= 2:
+            expected_ratio = (m_val - 1.0) / m_val
+            assert math.isclose(s_row["a_step"], expected_ratio * r_row["a_step"], abs_tol=1e-12)
+
+    # 4. Strict M=1 degeneration to 0.0 in raw_loro & shrunk_loro (both N=2 intra-rollout repeat and N=1 singleton),
+    #    even when singleton="critic" and adv_gae != 0 (no fabricated cross-rollout advantage or critic fallback!)
+    for m1_key in ((0, 6), (0, 7), (3, 2)):
+        assert a_raw[m1_key]["anchor_M"] == 1
+        assert a_raw[m1_key]["anchor_baseline"] is None
+        assert a_shr[m1_key]["anchor_baseline"] is None
+        assert a_raw[m1_key]["a_step"] == 0.0 and a_shr[m1_key]["a_step"] == 0.0
+        assert math.isclose(a_raw[m1_key]["a_final"], a_raw[m1_key]["a_macro"], abs_tol=1e-12)
+        assert math.isclose(a_shr[m1_key]["a_final"], a_shr[m1_key]["a_macro"], abs_tol=1e-12)
+
+    # A focal utility many orders larger than its peers must not cancel
+    # their values when computing its external baseline.
+    _, _, large = run_spec(build_group(u0_shift=1e18), [0, 0, 0, 0],
+                           {**common, "agg_mode": "raw_loro"})
+    assert large[(0, 1)]["anchor_baseline"] == b0_1
+
+
 def test_config_validation(tmp_path=None):
     tmp = Path(tmp_path or tempfile.mkdtemp())
     _write_critic(tmp / "critic", ["eef_z"])
-    valid_spec = {"omega": 1.0, "gamma": 0.95, "step_mode": "boot", "mc_blend": 0.5, "decouple_solved_suffix": True}
+    valid_spec = {
+        "omega": 1.0, "gamma": 0.95, "step_mode": "boot", "mc_blend": 0.5,
+        "decouple_solved_suffix": True, "anchor_include_perc_called": False, "agg_mode": "shrunk_loro",
+    }
 
     # train.advantage_arg_error
     base = dict(
@@ -366,6 +580,8 @@ def test_config_validation(tmp_path=None):
         gigpo_spec=json.dumps(valid_spec),
     )
     assert T.advantage_arg_error(SimpleNamespace(**base)) is None
+    for mode in GC.GIGPO_AGG_MODES:
+        assert T.advantage_arg_error(SimpleNamespace(**dict(base, gigpo_spec=json.dumps({**valid_spec, "agg_mode": mode})))) is None
     for bad in (
         dict(advantage_mode="grpo", critic_dir=None, gae_lambda=0.0, critic_cotrain=False),
         dict(critic_hidden="current", pack_assignment="trajectory"),
@@ -373,6 +589,10 @@ def test_config_validation(tmp_path=None):
         dict(gigpo_spec=json.dumps({"omega": -1.0})),
         dict(gigpo_spec=json.dumps({"omega": True})),
         dict(gigpo_spec=json.dumps({"unknown_key": 1})),
+        dict(gigpo_spec=json.dumps({"anchor_include_perc_called": 1})),
+        dict(gigpo_spec=json.dumps({"anchor_include_perc_called": "false"})),
+        dict(gigpo_spec=json.dumps({"agg_mode": "loro"})),
+        dict(gigpo_spec=json.dumps({"agg_mode": None})),
     ):
         assert T.advantage_arg_error(SimpleNamespace(**dict(base, **bad))), bad
 
@@ -392,6 +612,8 @@ def test_config_validation(tmp_path=None):
         dict(stratified_finish_sampling="yes"),
         dict(advantage_mode="grpo", critic_dir=None, gae_lambda=0.0, critic_cotrain=False),
         dict(gigpo_spec={"gamma": 0.0}),
+        dict(gigpo_spec={"anchor_include_perc_called": "yes"}),
+        dict(gigpo_spec={"agg_mode": "invalid_mode"}),
     ):
         try:
             FR.validate_advantage_config(dict(cfg, **bad))
