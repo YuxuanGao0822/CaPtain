@@ -397,3 +397,106 @@ def test_env_server_run_episode_forwards_frontier_server_args_safely(tmp_path: P
         "--post-calibration-state-sha256",
         "a" * 64,
     ]
+
+
+def test_fork_of_fork_blocks_progress_and_pre_grasp_but_allows_subgoal_chaining(tmp_path: Path) -> None:
+    pool = FF.FrontierPool(tmp_path / "frontier_states", {"min_pool_size": 1}, seed=11)
+
+    # 1. Failed fork rollout with pre_grasp / progress must NOT self-clone into pool
+    ep_pg = tmp_path / "fork_pg"
+    _write_mark_state(ep_pg, 2, 1.0)
+    rows_pg = [
+        _row(1, n_sat=0, n_goals=1, eef_tgt_dist=0.09, grip_open=1.0),
+        _row(2, n_sat=0, n_goals=1, eef_tgt_dist=0.06, grip_open=0.95, ever_held=True, n_close=1),
+    ]
+    res_pg = _fail_result(ep_pg, suite="libero_goal", task_id=3, seed=1001, sid="fork_pg_s1")
+    res_pg["frontier_fork_id"] = "f0001_00001_pre"
+
+    ep_pr = tmp_path / "fork_pr"
+    _write_mark_state(ep_pr, 2, 2.0)
+    rows_pr = [
+        _row(1, n_sat=0, n_goals=1, closure=[0.0], active_is_joint=True),
+        _row(2, n_sat=0, n_goals=1, closure=[0.40], active_is_joint=True, grip_open=0.9),
+    ]
+    res_pr = _fail_result(ep_pr, suite="libero_goal", task_id=0, seed=1002, sid="fork_pr_s1")
+    res_pr["frontier_fork_id"] = "f0001_00002_pro"
+
+    # 2. Failed fork rollout that strictly advances subgoal (1/3 -> 2/3) MUST still chain
+    ep_sub = tmp_path / "fork_sub"
+    _write_mark_state(ep_sub, 2, 3.0)
+    rows_sub = [
+        _row(1, n_sat=1, n_goals=3, grip_open=1.0),
+        _row(2, n_sat=2, n_goals=3, grip_open=0.95),
+    ]
+    res_sub = _fail_result(ep_sub, suite="libero_10", task_id=6, seed=1003, sid="fork_sub_s1")
+    res_sub["frontier_fork_id"] = "f0001_00003_sub"
+
+    entries = [
+        {"suite": "libero_goal", "task_id": 3, "seed": 1001, "K": 0, "frontier_fork_id": "f0001_00001_pre"},
+        {"suite": "libero_goal", "task_id": 0, "seed": 1002, "K": 0, "frontier_fork_id": "f0001_00002_pro"},
+        {"suite": "libero_10", "task_id": 6, "seed": 1003, "K": 0, "frontier_fork_id": "f0001_00003_sub"},
+    ]
+    stats = pool.observe_batch(
+        entries,
+        [res_pg, res_pr, res_sub],
+        step=2,
+        rows_by_dir={str(ep_pg): rows_pg, str(ep_pr): rows_pr, str(ep_sub): rows_sub},
+    )
+    assert stats["frontier/added_pre_grasp"] == 0
+    assert stats["frontier/added_progress"] == 0
+    assert stats["frontier/added_subgoal"] == 1
+    assert stats["frontier/pool_size"] == 1
+
+
+def test_load_state_dict_purges_disabled_tiers_and_dead_forks_on_resume(tmp_path: Path) -> None:
+    pool_v1 = FF.FrontierPool(tmp_path / "frontier_states", {"min_pool_size": 1, "evict_zero_trials": 8}, seed=17)
+
+    ep_sub_ok = tmp_path / "ep_sub_ok"
+    ep_sub_dead = tmp_path / "ep_sub_dead"
+    ep_pro = tmp_path / "ep_pro"
+    ep_pre = tmp_path / "ep_pre"
+    for idx, ep in enumerate((ep_sub_ok, ep_sub_dead, ep_pro, ep_pre), start=1):
+        _write_mark_state(ep, 2, float(idx))
+
+    rows_by_dir = {
+        str(ep_sub_ok): [_row(1, n_sat=0, n_goals=2), _row(2, n_sat=1, n_goals=2, grip_open=0.9)],
+        str(ep_sub_dead): [_row(1, n_sat=0, n_goals=2), _row(2, n_sat=1, n_goals=2, grip_open=0.9)],
+        str(ep_pro): [_row(1, n_sat=0, n_goals=1, closure=[0.0]), _row(2, n_sat=0, n_goals=1, closure=[0.45], grip_open=0.9)],
+        str(ep_pre): [_row(1, n_sat=0, n_goals=1, eef_tgt_dist=0.3), _row(2, n_sat=0, n_goals=1, eef_tgt_dist=0.06, grip_open=0.9, n_close=1)],
+    }
+    entries = [
+        {"suite": "libero_10", "task_id": 1, "seed": 1001, "K": 0},
+        {"suite": "libero_10", "task_id": 2, "seed": 1002, "K": 0},
+        {"suite": "libero_goal", "task_id": 0, "seed": 1003, "K": 0},
+        {"suite": "libero_goal", "task_id": 3, "seed": 1004, "K": 0},
+    ]
+    results = [
+        _fail_result(ep_sub_ok, suite="libero_10", task_id=1, seed=1001, sid="s1"),
+        _fail_result(ep_sub_dead, suite="libero_10", task_id=2, seed=1002, sid="s2"),
+        _fail_result(ep_pro, suite="libero_goal", task_id=0, seed=1003, sid="s3"),
+        _fail_result(ep_pre, suite="libero_goal", task_id=3, seed=1004, sid="s4"),
+    ]
+    pool_v1.observe_batch(entries, results, step=1, rows_by_dir=rows_by_dir)
+    assert len(pool_v1.forks) == 4
+    # Simulate 0/4 failures on ep_sub_dead (not evicted yet under evict_zero_trials=8)
+    for item in pool_v1.forks.values():
+        if item["parent_sid"] == "s2":
+            item["trials"] = 4
+            item["successes"] = 0
+
+    saved = pool_v1.state_dict()
+    pool_v2 = FF.FrontierPool(
+        tmp_path / "frontier_states",
+        {
+            "fork_fraction": 0.25,
+            "allow_progress": False,
+            "allow_pre_grasp": False,
+            "evict_zero_trials": 4,
+            "min_pool_size": 4,
+        },
+        seed=17,
+    )
+    pool_v2.load_state_dict(saved)
+    assert len(pool_v2.forks) == 1
+    only = next(iter(pool_v2.forks.values()))
+    assert only["tier"] == "subgoal" and only["parent_sid"] == "s1"

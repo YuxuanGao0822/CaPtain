@@ -46,7 +46,9 @@ DEFAULT_FRONTIER_SPEC: dict[str, Any] = {
     "min_request_index": 2,
     "frontier_horizon": 40,
     "all_fail_groups_only": False,
+    "allow_progress": True,
     "allow_pre_grasp": True,
+    "allow_fork_of_fork_non_subgoal": False,
     "max_fresh_reject_tries": 12,
 }
 
@@ -97,7 +99,7 @@ def frontier_spec_error(spec: Any) -> str | None:
     fh = merged["frontier_horizon"]
     if fh is not None and (type(fh) is not int or fh < 4):
         return "frontier_fork.frontier_horizon must be null or an integer >= 4"
-    for key in ("all_fail_groups_only", "allow_pre_grasp"):
+    for key in ("all_fail_groups_only", "allow_progress", "allow_pre_grasp", "allow_fork_of_fork_non_subgoal"):
         if type(merged[key]) is not bool:
             return f"frontier_fork.{key} must be a boolean"
     return None
@@ -153,6 +155,8 @@ def extract_frontier_candidate(
     rows: list[dict[str, Any]],
     result: Mapping[str, Any],
     spec: Mapping[str, Any],
+    *,
+    allow_non_subgoal: bool = True,
 ) -> dict[str, Any] | None:
     """Extract the highest-priority physically stable milestone from a failed episode.
 
@@ -207,41 +211,42 @@ def extract_frontier_candidate(
         }
 
     # Tier 2: Significant physical/joint progress frontier (covers Goal 0/1 and Long 0/2)
-    best_prog: tuple[float, int, dict[str, Any], Path] | None = None
-    for row in rows:
-        if not _is_stable_frontier_row(row, spec):
-            continue
-        f = row.get("f") or {}
-        closure = _unsatisfied_max_closure(row)
-        is_joint = bool(f.get("active_is_joint"))
-        thresh = float(spec["min_joint_closure"] if is_joint else spec["min_closure"])
-        if closure < thresh or (closure - init_closure) < 0.15:
-            continue
-        req = int(row["request_index"])
-        path = _mark_state_path(ep_dir, req)
-        if path is None:
-            continue
-        if best_prog is None or closure > best_prog[0] or (closure == best_prog[0] and req < best_prog[1]):
-            best_prog = (closure, req, row, path)
-    if best_prog is not None:
-        closure, req, row, path = best_prog
-        return {
-            "tier": "progress",
-            "request_index": req,
-            "src_state_path": str(path),
-            "score": round(closure, 4),
-            "n_sat": int(round(float((row.get("f") or {}).get("n_sat") or 0.0))),
-            "n_goals": n_goals,
-            "closure": closure,
-            "suite": str(result["suite"]),
-            "task_id": int(result["task_id"]),
-            "seed": int(result["seed"]),
-            "parent_sid": str(result.get("sid") or ""),
-            "trajectory_id": str(result.get("trajectory_id") or f"fresh:{result['suite']}:{result['task_id']}:{result['seed']}"),
-        }
+    if allow_non_subgoal and spec.get("allow_progress", True):
+        best_prog: tuple[float, int, dict[str, Any], Path] | None = None
+        for row in rows:
+            if not _is_stable_frontier_row(row, spec):
+                continue
+            f = row.get("f") or {}
+            closure = _unsatisfied_max_closure(row)
+            is_joint = bool(f.get("active_is_joint"))
+            thresh = float(spec["min_joint_closure"] if is_joint else spec["min_closure"])
+            if closure < thresh or (closure - init_closure) < 0.15:
+                continue
+            req = int(row["request_index"])
+            path = _mark_state_path(ep_dir, req)
+            if path is None:
+                continue
+            if best_prog is None or closure > best_prog[0] or (closure == best_prog[0] and req < best_prog[1]):
+                best_prog = (closure, req, row, path)
+        if best_prog is not None:
+            closure, req, row, path = best_prog
+            return {
+                "tier": "progress",
+                "request_index": req,
+                "src_state_path": str(path),
+                "score": round(closure, 4),
+                "n_sat": int(round(float((row.get("f") or {}).get("n_sat") or 0.0))),
+                "n_goals": n_goals,
+                "closure": closure,
+                "suite": str(result["suite"]),
+                "task_id": int(result["task_id"]),
+                "seed": int(result["seed"]),
+                "parent_sid": str(result.get("sid") or ""),
+                "trajectory_id": str(result.get("trajectory_id") or f"fresh:{result['suite']}:{result['task_id']}:{result['seed']}"),
+            }
 
     # Tier 3: Pre-grasp frontier when the rollout actually attempted grasping and failed
-    if spec.get("allow_pre_grasp", True):
+    if allow_non_subgoal and spec.get("allow_pre_grasp", True):
         attempted_grasp = any(
             bool((r.get("f") or {}).get("ever_held")) or int((r.get("f") or {}).get("n_close") or 0) > 0
             for r in rows
@@ -571,7 +576,9 @@ class FrontierPool:
                     rows = None
             if not rows:
                 continue
-            cand = extract_frontier_candidate(ep_dir, rows, res, self.spec)
+            is_fork_parent = bool(entry.get("frontier_fork_id") or res.get("frontier_fork_id"))
+            allow_non_subgoal = (not is_fork_parent) or bool(self.spec.get("allow_fork_of_fork_non_subgoal", False))
+            cand = extract_frontier_candidate(ep_dir, rows, res, self.spec, allow_non_subgoal=allow_non_subgoal)
             if cand is not None and self._add_candidate(cand, step=step, all_fail_parent=all_fail_group):
                 added_by_tier[cand["tier"]] += 1
 
@@ -626,13 +633,29 @@ class FrontierPool:
             self.rng.setstate((raw_rng[0], tuple(raw_rng[1]), raw_rng[2]))
         self.task_ema = {str(k): float(v) for k, v in (state.get("task_ema") or {}).items()}
         self.task_fresh_seen = {str(k): int(v) for k, v in (state.get("task_fresh_seen") or {}).items()}
-        self.forks = {
-            str(fid): dict(item)
-            for fid, item in (state.get("forks") or {}).items()
-            if Path(item["state_file"]).is_file()
-        }
+        allowed_tiers = {"subgoal"}
+        if self.spec.get("allow_progress", True):
+            allowed_tiers.add("progress")
+        if self.spec.get("allow_pre_grasp", True):
+            allowed_tiers.add("pre_grasp")
+        restored_forks: dict[str, dict[str, Any]] = {}
+        for fid, item in (state.get("forks") or {}).items():
+            if not Path(item["state_file"]).is_file():
+                continue
+            if str(item.get("tier") or "") not in allowed_tiers:
+                continue
+            trials = int(item.get("trials") or 0)
+            succ = int(item.get("successes") or 0)
+            if trials >= int(self.spec["retire_min_trials"]) and (succ / trials) >= self.spec["retire_success_rate"]:
+                continue
+            if trials >= int(self.spec["evict_zero_trials"]) and succ == 0:
+                continue
+            if trials >= int(self.spec["max_fork_trials"]):
+                continue
+            restored_forks[str(fid)] = dict(item)
+        self.forks = restored_forks
         self.seen_parents = set(str(x) for x in (state.get("seen_parents") or ()))
-        self.fork_credit = float(state.get("fork_credit") or 0.0)
+        self.fork_credit = max(0.0, min(1.0, float(state.get("fork_credit") or 0.0)))
         self.next_seq = int(state.get("next_seq") or 0)
         self.stats_total = defaultdict(int, {str(k): int(v) for k, v in (state.get("stats_total") or {}).items()})
 
