@@ -310,6 +310,7 @@ def test_fresh_run_wires_frontier_fork_to_env_and_train_commands(tmp_path: Path)
         "sampler_topk": 20,
         "full_finetune": True,
         "advantage_mode": "physcritic",
+        "reward_mode": "final_success_binary_v1",
         "critic_dir": str(critic),
         "critic_cotrain": True,
         "critic_hidden": "none",
