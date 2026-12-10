@@ -177,6 +177,8 @@ DEFAULTS = {
     # PA-GiGPO step-level anchor credit + decoupled solved-suffix termination (rl/gigpo_credit.py); default off
     "gigpo_spec": None,
     "stratified_finish_sampling": False,
+    # Online Self-Forking Counterfactual RL (rl/frontier_fork.py); default off
+    "frontier_fork": None,
 }
 TRAIN_KEYS = ("lr", "kl_beta", "adv_std_floor", "max_grad_norm", "warmup_steps", "save_steps", "max_steps", "seed",
               "lora_r", "lora_alpha", "max_seq_tokens", "hard_max_tokens", "prompts_per_step", "num_generations", "max_infrastructure_rate",
@@ -187,7 +189,7 @@ SOURCE_FILES = ("train.py", "grad_accum.py", "raw_request_training.py", "env_ser
                 "reward.py", "training_resume.py", "rollout_storage.py", "fresh_run.py", "toolchain_preflight.py",
                 "reward_segment.py", "segment_bank.py",
                 "segment_curriculum.py", "prefix_chains.py", "code_reward.py", "infra_pipeline.py", "physics_critic.py",
-                "critic_features.py", "critic_cotrain.py", "gigpo_credit.py", "nccl_refit.py", "stream_pool.py", "vllm_worker_ext.py",
+                "critic_features.py", "critic_cotrain.py", "gigpo_credit.py", "frontier_fork.py", "nccl_refit.py", "stream_pool.py", "vllm_worker_ext.py",
                 "fresh_start_bank.py")
 SEGMENT_TRAIN_KEYS = ("segment_horizon", "curriculum_episode_fraction", "curriculum_frontier_step", "curriculum_advance_fraction",
                       "max_infidelity_rate", "curriculum_mode", "curriculum_active_fraction", "curriculum_active_min_delta",
@@ -504,6 +506,17 @@ def validate_advantage_config(cfg):
             raise RunError("gigpo_spec needs the physics-only co-trained critic (advantage_mode physcritic, critic_cotrain, critic_hidden none)")
         if resolve_gigpo_spec(cfg["gigpo_spec"])["decouple_solved_suffix"] and cfg.get("solved_suffix_credit"):
             raise RunError("gigpo_spec decouple_solved_suffix replaces solved_suffix_credit; set solved_suffix_credit to false")
+    if cfg.get("frontier_fork") is not None:
+        from frontier_fork import frontier_spec_error, resolve_frontier_spec
+        err = frontier_spec_error(cfg["frontier_fork"])
+        if err:
+            raise RunError(err)
+        if not cfg.get("segment_bank"):
+            raise RunError("frontier_fork needs segment_bank (fresh_start_pool / segment curriculum)")
+        group_sz = cfg["stream_group_size"] if cfg.get("streaming") else cfg["num_generations"]
+        if group_sz < 2:
+            raise RunError("frontier_fork needs group sampling (stream_group_size >= 2 or num_generations >= 2)")
+        cfg["frontier_fork"] = resolve_frontier_spec(cfg["frontier_fork"])
     if cfg["advantage_mode"] == "grpo":
         if cfg["critic_dir"] is not None or lam != 0.0 or cfg["critic_cotrain"]:
             raise RunError("critic_dir / gae_lambda / critic_cotrain need advantage_mode physcritic")
@@ -894,6 +907,8 @@ def role_commands(cfg, node, resume=False):
         commands["env"] += ["--solved-suffix-credit"]
     if cfg.get("stratified_finish_sampling"):
         commands["env"] += ["--stratified-finish-sampling"]
+    if cfg.get("frontier_fork"):
+        commands["env"] += ["--save-mark-states"]
     if cfg.get("artifact_root"):
         commands["env"] += ["--artifact-root", str(cfg["artifact_root"])]
     if (cfg.get("heldout_monitor") or {}).get("ev12_harness"):
@@ -993,6 +1008,8 @@ def role_commands(cfg, node, resume=False):
         train += ["--reward-patch", json.dumps(cfg["reward_patch"], sort_keys=True)]
     if cfg.get("gigpo_spec"):                  # PA-GiGPO step-level anchor credit (rl/gigpo_credit.py)
         train += ["--gigpo-spec", json.dumps(cfg["gigpo_spec"], sort_keys=True)]
+    if cfg.get("frontier_fork"):               # Online Self-Forking Counterfactual RL (rl/frontier_fork.py)
+        train += ["--frontier-fork", json.dumps(cfg["frontier_fork"], sort_keys=True)]
     if cfg.get("staged_reward"):               # staged subgoal reward: from the config on every start / resume (pinned switch)
         train += ["--staged-reward", json.dumps(cfg["staged_reward"], sort_keys=True)]
     if cfg.get("overlength_guard"):            # over-length guard (trainer side): from the config on every start / resume (pinned switch)
@@ -1138,7 +1155,7 @@ LAYOUT_KEYS = ("nnodes", "single_node", "rollout_nodes", "train_nodes", "train_g
                "harness_fast_loop", "harness_lazy_render",
                "heldout_monitor",   # no-gradient held-out monitor episodes
                "reward_patch",      # missed-finish reward change; the harness fast-loop gates above are identity-tested
-               "gigpo_spec", "stratified_finish_sampling")
+               "gigpo_spec", "stratified_finish_sampling", "frontier_fork")
 
 
 # Mid-run changes. relocate() normally accepts only LAYOUT_KEYS (and max_steps / save_steps / harness / start_exclude); every

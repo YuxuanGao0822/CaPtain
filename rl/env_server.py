@@ -350,8 +350,8 @@ def _early_rows(out_dir: Path, snap: Path) -> list[dict]:
 
 def early_stop_begin(out_dir: Path, sid: str, suite: str, task_id: int, segment: dict | None) -> dict | None:
     spec = EARLY["spec"]
-    if spec is None or (segment is not None and int(segment.get("K", 0)) != 0) or (segment or {}).get("monitor"):
-        return None                      # off, a replayed-prefix segment (not a fresh start), or a held-out monitor episode (no early stop)
+    if spec is None or (segment is not None and int(segment.get("K", 0)) != 0) or (segment or {}).get("monitor") or (segment or {}).get("frontier_fork_id"):
+        return None                      # off, a replayed-prefix segment, a frontier fork, or a held-out monitor episode (no early stop)
     (out_dir / LIVE_MARKS_FLAG).write_text("1\n")
     snap = Path(spec.get("snapshot_root") or "/dev/shm/captain-earlystop") / f"{os.getpid()}-{sid}"
     snap.mkdir(parents=True, exist_ok=True)
@@ -682,6 +682,15 @@ def run_episode(body: dict, segment: dict | None = None) -> dict:
         command = episode_command(suite=suite, task_id=task_id, seed=seed, sid=sid, out_dir=out_dir, egl_device=dev,
                                   max_requests=k + int(segment["horizon"]), harness=hroot)
         command += ["--mark-requests"] + (["--replay-prefix", str(prefix)] if k else [])
+        if STATE.get("save_mark_states"):
+            command += ["--server-arg=--save-mark-states"]
+        pcs_file = segment.get("post_calibration_state_file")
+        if pcs_file:
+            command += ["--server-arg=--post-calibration-state-file", f"--server-arg={pcs_file}"]
+            if segment.get("post_calibration_state_sha256"):
+                command += ["--server-arg=--post-calibration-state-sha256",
+                            f"--server-arg={segment['post_calibration_state_sha256']}"]
+            command += ["--sandbox-hide", str(Path(pcs_file).parent)]
         if k and segment.get("source_dir"):
             command += ["--sandbox-hide", str(segment["source_dir"])]
         if k and segment.get("handoff") == "clean":
@@ -880,6 +889,9 @@ def run_segment(body: dict) -> dict:
     result = run_episode({"suite": entry["suite"], "task_id": entry["task_id"], "seed": entry["seed"], "sid": body.get("sid"),
                           "step": body.get("step", "na"), "_t_arrival_wall": body.get("_t_arrival_wall")}, segment=entry)
     result.update(start_id=entry.get("start_id"), trajectory_id=entry.get("trajectory_id"), K=int(entry["K"]), horizon=entry["horizon"])
+    if entry.get("frontier_fork_id"):
+        result["frontier_fork_id"] = entry["frontier_fork_id"]
+        result["frontier_tier"] = entry.get("frontier_tier")
     return result
 
 
@@ -962,6 +974,8 @@ def main() -> None:
                     help="uniformly select at most N original requests per episode; -1 keeps all")
     ap.add_argument("--stratified-finish-sampling", action="store_true",
                     help="Horvitz-Thompson stratified selection: always include finish() attempts and the final request")
+    ap.add_argument("--save-mark-states", action="store_true",
+                    help="pass --save-mark-states to harness env_server for online frontier state snapshots (frontier-fork/v1)")
     ap.add_argument("--max-request-tokens", type=int, default=None,
                     help="over-length guard: a request with prompt + completion tokens above this (the trainer's hard cap) is not eligible "
                          "for training selection (recorded as over_cap); default off")
@@ -1003,6 +1017,7 @@ def main() -> None:
                                          "hard_limit": args.context_hard_limit or None} if args.student_profile else None)},
         "max_training_requests": args.max_training_requests, "solved_suffix_credit": bool(args.solved_suffix_credit),
         "stratified_finish_sampling": bool(args.stratified_finish_sampling),
+        "save_mark_states": bool(args.save_mark_states),
         "code_reward": args.code_reward,
         "raw_record_dir": args.raw_record_dir,
     })

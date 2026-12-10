@@ -212,6 +212,9 @@ def run_segment_one(entry: dict, step: int, gi: int) -> dict:
     r["group"] = gi
     r["suite"], r["task_id"], r["seed"], r["sid"] = entry["suite"], entry["task_id"], entry["seed"], payload["sid"]
     r["start_id"], r["K"] = entry["start_id"], entry["K"]
+    if entry.get("frontier_fork_id"):
+        r["frontier_fork_id"] = entry["frontier_fork_id"]
+        r["frontier_tier"] = entry.get("frontier_tier")
     if r.get("verdict") == "replay_infidelity":
         r["sample_path"] = None
     return r
@@ -315,6 +318,9 @@ def collect_segment_rollouts(entries: list[dict], step: int, num_generations: in
         r["group"] = p["group"]
         r["suite"], r["task_id"], r["seed"], r["sid"] = p["entry"]["suite"], p["entry"]["task_id"], p["entry"]["seed"], p["sid"]
         r["start_id"], r["K"] = p["entry"]["start_id"], p["entry"]["K"]
+        if p["entry"].get("frontier_fork_id"):
+            r["frontier_fork_id"] = p["entry"]["frontier_fork_id"]
+            r["frontier_tier"] = p["entry"].get("frontier_tier")
         if r.get("verdict") == "replay_infidelity":
             r["sample_path"] = None   # a diverged replay is not a sample of this start
     return results
@@ -1441,6 +1447,21 @@ def advantage_arg_error(args) -> str | None:
         err = gigpo_spec_error(parsed)
         if err:
             return f"--gigpo-spec: {err}"
+    fspec = getattr(args, "frontier_fork", None)
+    if fspec is not None:
+        try:
+            parsed_f = json.loads(fspec) if isinstance(fspec, str) else fspec
+        except ValueError as exc:
+            return f"--frontier-fork invalid JSON: {exc}"
+        from frontier_fork import frontier_spec_error
+        err = frontier_spec_error(parsed_f)
+        if err:
+            return f"--frontier-fork: {err}"
+        if getattr(args, "segment_bank", None) is None:
+            return "--frontier-fork needs --segment-bank"
+        group_sz = int(getattr(args, "stream_group_size", 1)) if getattr(args, "streaming", False) else int(getattr(args, "num_generations", 1))
+        if group_sz < 2:
+            return "--frontier-fork needs --stream-group-size >= 2 (streaming) or --num-generations >= 2"
     if args.advantage_mode == "grpo":
         if args.critic_dir is not None or args.gae_lambda != 0.0 or getattr(args, "critic_cotrain", False) \
                 or float(getattr(args, "false_finish_reward", 0.0)):
@@ -1768,6 +1789,8 @@ def main() -> None:
                          "+ the critic's per-request shaping; 'critic' = plain critic GAE advantages (only the sampling changes)")
     ap.add_argument("--gigpo-spec", default=None,
                     help="PA-GiGPO JSON config for anchor-state step advantages and decoupled solved-suffix termination (rl/gigpo_credit.py); default off")
+    ap.add_argument("--frontier-fork", default=None,
+                    help="Online Self-Forking Counterfactual RL JSON config (rl/frontier_fork.py); default off")
     ap.add_argument("--grad-accum-rounds", type=int, default=1,
                     help="one optimizer step per this many collection rounds (gradients of the rounds summed with the normalisation of "
                          "one big batch, rl/grad_accum.py); checkpoints only at cycle boundaries (save_steps, start_step, max_steps % K == 0)")
@@ -1855,6 +1878,11 @@ def main() -> None:
     if args.gigpo_spec:
         GIGPO_SPEC = json.loads(args.gigpo_spec)
         print(f"[gigpo] PA-GiGPO ON: {GIGPO_SPEC}", flush=True)
+    FRONTIER_SPEC = None
+    if args.frontier_fork:
+        from frontier_fork import resolve_frontier_spec
+        FRONTIER_SPEC = resolve_frontier_spec(json.loads(args.frontier_fork))
+        print(f"[frontier] Self-Forking Counterfactual RL ON: {FRONTIER_SPEC}", flush=True)
     if args.grad_accum_rounds > 1:
         k = args.grad_accum_rounds
         if args.save_steps % k or args.start_step % k or args.max_steps % k:
@@ -2166,6 +2194,14 @@ def main() -> None:
             if getattr(curriculum, "start_weights_previous", None):
                 log(f"[init] start weights switched on resume (pinned): {curriculum.start_weights_previous[:12]} -> "
                     f"{curriculum.start_weights_sha[:12]} (population, order and rng state kept)")
+    frontier_pool = None
+    if FRONTIER_SPEC is not None and is_main:
+        from frontier_fork import FrontierPool
+        frontier_pool = FrontierPool(args.output_dir / "frontier_states", FRONTIER_SPEC, seed=args.seed)
+        if resume_state is not None and resume_state.get("frontier_pool"):
+            frontier_pool.load_state_dict(resume_state["frontier_pool"])
+            log(f"[frontier] restored pool from checkpoint: {len(frontier_pool.forks)} active forks, "
+                f"{len(frontier_pool.task_ema)} tracked tasks")
     prompts = curriculum.prompts if curriculum is not None else community_prompts(args.suites, args.tasks, args.seeds)
     rng = random.Random(args.seed)
     order = list(range(len(prompts)))
@@ -2229,6 +2265,7 @@ def main() -> None:
                 "prompt_cursor": cursor, "prompt_rng": rng.getstate(), "rank_rng": rank_rng, "args": vars(args),
                 **({"segment_curriculum": curriculum_state if curriculum_state is not None else _locked_state(curriculum)}
                    if curriculum is not None else {}),
+                **({"frontier_pool": _locked_state(frontier_pool)} if frontier_pool is not None else {}),
                 **({"cocritic": {"state_dict": {k: v.detach().cpu() for k, v in cocritic.state_dict().items()},
                                  "optimizer": cocritic_opt.state_dict(), "sigma": cocritic_sigma}} if cocritic is not None else {})}
 
@@ -2399,6 +2436,8 @@ def main() -> None:
 
                     def _draw(n):
                         with CURRICULUM_LOCK:
+                            if frontier_pool is not None:
+                                return frontier_pool.draw_starts(n, curriculum)
                             return curriculum.next_batch(n)
                     mon_kw = {}
                     if args.heldout_monitor:
@@ -2446,6 +2485,8 @@ def main() -> None:
                 async_info.update(stream=sinfo, t_wait=sinfo["stream/t_wait_s"], t_collect=0.0)
                 with CURRICULUM_LOCK:
                     segment_stats = curriculum.update(entries, results)
+                    if frontier_pool is not None:
+                        segment_stats.update(frontier_pool.observe_batch(entries, results, step=step))
                 segment_stats["segment/infidelity_rate"] = sum(r.get("verdict") == "replay_infidelity" for r in results) / max(1, len(results))
                 from reward_segment import branch_stats, group_signal_stats
                 segment_stats.update(group_signal_stats(results))
@@ -2458,9 +2499,11 @@ def main() -> None:
                     results, async_info["t_collect"] = future.result()
                     async_info["t_wait"] = time.time() - t_wait
                 else:
-                    entries = curriculum.next_batch(args.prompts_per_step)
+                    entries = frontier_pool.draw_starts(args.prompts_per_step, curriculum) if frontier_pool is not None else curriculum.next_batch(args.prompts_per_step)
                     results, async_info["t_collect"] = timed_collect(entries, step)
                 segment_stats = curriculum.update(entries, results)
+                if frontier_pool is not None:
+                    segment_stats.update(frontier_pool.observe_batch(entries, results, step=step))
                 segment_stats["segment/infidelity_rate"] = sum(r.get("verdict") == "replay_infidelity" for r in results) / max(1, len(results))
                 from reward_segment import branch_stats, group_signal_stats
                 segment_stats.update(group_signal_stats(results))
@@ -3154,7 +3197,9 @@ def main() -> None:
                                          "goal_progress": d.get("goal_progress"), "goal_count": d.get("goal_count"),
                                          "initial_goals_satisfied": d.get("initial_goals_satisfied"), "final_goals_satisfied": d.get("final_goals_satisfied"),
                                          "episode_dir": r.get("episode_dir"), "finish_note": d.get("finish_note"), "error": d.get("error"),
-                                         **({"start_group": r["start_group"]} if "start_group" in r else {})}) + "\n")
+                                         **({"start_group": r["start_group"]} if "start_group" in r else {}),
+                                         **({"frontier_fork_id": r["frontier_fork_id"], "frontier_tier": r.get("frontier_tier")}
+                                            if r.get("frontier_fork_id") else {})}) + "\n")
             log(f"[step {step}] reward {rec['reward']:.3f} (std {rec['reward_std']:.2f}) success {rec['success_rate']:.2f} ff {rec['false_finish_rate']:.2f} "
                 f"verdicts {dict(verdicts)} trained {len(active)}/{len(results)} segments {n_segments_global} tokens {n_tokens_global:.0f} loss {rec['loss']:.4f} kl {rec['kl']:.4f} gn {rec['grad_norm']:.3f} "
                 f"env {t_env:.0f}s train {t_train:.0f}s export {t_export:.0f}s sync {t_sync:.0f}s build {build_global}"
